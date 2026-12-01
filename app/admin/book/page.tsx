@@ -19,6 +19,7 @@ import {
   ChevronDown,
   Search,
   UserCheck,
+  UserMinus,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -107,10 +108,11 @@ export default function BookSeatPage() {
   // Firestore Live Data
   const [slots, setSlots] = useState<TimeSlot[]>([]);
   const [students, setStudents] = useState<Student[]>([]);
+  const [studentsLoaded, setStudentsLoaded] = useState<boolean>(false);
   const [floors, setFloors] = useState<Floor[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [seats, setSeats] = useState<Seat[]>([]);
-  const [dateBookings, setDateBookings] = useState<Booking[]>([]);
+  const [allActiveBookings, setAllActiveBookings] = useState<Booking[]>([]);
   const [loadingMap, setLoadingMap] = useState<boolean>(true);
 
   // Step 4: Selected Seat Side Panel
@@ -118,11 +120,18 @@ export default function BookSeatPage() {
   const [customAmount, setCustomAmount] = useState<string>('');
   const [confirming, setConfirming] = useState<boolean>(false);
 
-  // Step 6: Success Modal + Mark as Paid
+  // Step 6: Success Modal + Mark as Paid + Vacate Seat
   const [successModalOpen, setSuccessModalOpen] = useState<boolean>(false);
   const [createdSummary, setCreatedSummary] =
     useState<CreatedBookingSummary | null>(null);
   const [markingPaid, setMarkingPaid] = useState<boolean>(false);
+  const [vacateTarget, setVacateTarget] = useState<{
+    booking: Booking;
+    seatCode: string;
+    studentName: string;
+    shiftLabel: string;
+  } | null>(null);
+  const [vacating, setVacating] = useState<boolean>(false);
 
   // Close student dropdown on outside click
   useEffect(() => {
@@ -161,8 +170,12 @@ export default function BookSeatPage() {
         const list = snap.docs.map((d) => d.data() as Student);
         list.sort((a, b) => a.name.localeCompare(b.name));
         setStudents(list);
+        setStudentsLoaded(true);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'students')
+      (err) => {
+        setStudentsLoaded(true);
+        handleFirestoreError(err, OperationType.LIST, 'students');
+      }
     );
 
     const unsubFloors = onSnapshot(
@@ -218,26 +231,21 @@ export default function BookSeatPage() {
     return () => unsub();
   }, [user, adminProfile, selectedFloorId]);
 
-  // Load all active bookings for selected date (so Full Day / Morning / Evening overlaps resolve instantly)
+  // Load ALL persistent active bookings across all dates until explicitly vacated/removed
   useEffect(() => {
-    if (!user || !adminProfile || !bookingDate) return;
+    if (!user || !adminProfile) return;
 
-    const q = query(
-      collection(db, 'bookings'),
-      where('bookingDate', '==', bookingDate)
-    );
     const unsub = onSnapshot(
-      q,
+      collection(db, 'bookings'),
       (snap) => {
-        const allForDate = snap.docs.map((d) => d.data() as Booking);
-        setDateBookings(allForDate.filter((b) => b.status !== 'cancelled'));
+        const all = snap.docs.map((d) => d.data() as Booking);
+        setAllActiveBookings(all.filter((b) => b.status !== 'cancelled'));
       },
-      (err) =>
-        handleFirestoreError(err, OperationType.LIST, `bookings?bookingDate=${bookingDate}`)
+      (err) => handleFirestoreError(err, OperationType.LIST, 'bookings')
     );
 
     return () => unsub();
-  }, [user, adminProfile, bookingDate]);
+  }, [user, adminProfile]);
 
   const activeFloor = useMemo(
     () => floors.find((f) => f.id === selectedFloorId) || null,
@@ -283,11 +291,16 @@ export default function BookSeatPage() {
     [slots]
   );
 
+  const activeAssignments = useMemo(() => {
+    if (!studentsLoaded) return allActiveBookings;
+    return allActiveBookings.filter((bk) => studentMap.has(bk.studentId));
+  }, [allActiveBookings, studentsLoaded, studentMap]);
+
   const overlappingSeatBookingsMap = useMemo(() => {
     const map = new Map<string, Booking[]>();
     if (!selectedSlot) return map;
 
-    for (const bk of dateBookings) {
+    for (const bk of activeAssignments) {
       const bkSlot = slotMap.get(bk.slotId);
       const overlaps = bkSlot
         ? doSlotsOverlap(bkSlot, selectedSlot)
@@ -308,7 +321,7 @@ export default function BookSeatPage() {
     }
 
     return map;
-  }, [dateBookings, selectedSlot, slotMap]);
+  }, [activeAssignments, selectedSlot, slotMap]);
 
   const bookedSeatInfoMap = useMemo(() => {
     const map = new Map<string, BookedSeatDisplayInfo>();
@@ -361,7 +374,7 @@ export default function BookSeatPage() {
     const info = bookedSeatInfoMap.get(seat.id);
     if (info) {
       toast.error(
-        `Seat ${seat.seatCode} is unavailable — booked by ${info.studentName} (${info.shiftLabel}).`
+        `Seat ${seat.seatCode} is occupied by ${info.studentName} (${info.shiftLabel}) — vacate it first to reassign.`
       );
       setSelectedSeat(null);
       return;
@@ -390,19 +403,23 @@ export default function BookSeatPage() {
       return;
     }
 
-    // Client-side overlap check across all active bookings on this seat & date
-    const conflictingForSeat = dateBookings.filter((bk) => {
+    // Client-side persistent overlap check across all active seat assignments
+    const conflictingForSeat = activeAssignments.filter((bk) => {
       if (bk.seatId !== activeSelectedSeat.id) return false;
       const bkSlot = slotMap.get(bk.slotId);
       return bkSlot ? doSlotsOverlap(bkSlot, selectedSlot) : bk.slotId === selectedSlot.id;
     });
 
     if (conflictingForSeat.length > 0) {
-      const conflictShiftNames = conflictingForSeat
-        .map((bk) => slotMap.get(bk.slotId)?.name || 'another shift')
+      const conflictNames = conflictingForSeat
+        .map((bk) => {
+          const occupant = studentMap.get(bk.studentId)?.name || 'another student';
+          const shiftName = slotMap.get(bk.slotId)?.name || 'another shift';
+          return `${occupant} (${shiftName})`;
+        })
         .join(', ');
       toast.error(
-        `Seat ${activeSelectedSeat.seatCode} is already booked for ${conflictShiftNames} on ${bookingDate}.`
+        `Seat ${activeSelectedSeat.seatCode} is already occupied by ${conflictNames}. Vacate it first to reassign.`
       );
       setSelectedSeat(null);
       return;
@@ -416,7 +433,7 @@ export default function BookSeatPage() {
 
     setConfirming(true);
     const bookingId = generateDocId('bk');
-    const lockId = `${activeSelectedSeat.id}_${selectedSlotId}_${bookingDate}`;
+    const persistentLockId = `${activeSelectedSeat.id}_${selectedSlotId}`;
     const overlappingSlots = slots.filter((s) => doSlotsOverlap(s, selectedSlot));
     const slotsToCheck =
       overlappingSlots.length > 0 ? overlappingSlots : [selectedSlot];
@@ -424,14 +441,19 @@ export default function BookSeatPage() {
     try {
       await runTransaction(db, async (tx) => {
         const seatRef = doc(db, 'seats', activeSelectedSeat.id);
-        const lockRefs = slotsToCheck.map((s) => ({
+        const persistentLockRefs = slotsToCheck.map((s) => ({
+          slot: s,
+          ref: doc(db, 'booking_locks', `${activeSelectedSeat.id}_${s.id}`),
+        }));
+        const dateLockRefs = slotsToCheck.map((s) => ({
           slot: s,
           ref: doc(db, 'booking_locks', `${activeSelectedSeat.id}_${s.id}_${bookingDate}`),
         }));
 
-        const [seatSnap, ...lockSnaps] = await Promise.all([
+        const [seatSnap, ...allLockSnaps] = await Promise.all([
           tx.get(seatRef),
-          ...lockRefs.map((entry) => tx.get(entry.ref)),
+          ...persistentLockRefs.map((entry) => tx.get(entry.ref)),
+          ...dateLockRefs.map((entry) => tx.get(entry.ref)),
         ]);
 
         if (!seatSnap.exists()) {
@@ -442,18 +464,37 @@ export default function BookSeatPage() {
           throw new Error('SEAT_IN_MAINTENANCE');
         }
 
-        for (let i = 0; i < lockSnaps.length; i += 1) {
-          const snap = lockSnaps[i];
+        const persistentSnaps = allLockSnaps.slice(0, persistentLockRefs.length);
+        const dateSnaps = allLockSnaps.slice(persistentLockRefs.length);
+
+        for (let i = 0; i < persistentSnaps.length; i += 1) {
+          const snap = persistentSnaps[i];
           if (snap.exists()) {
             const lockData = snap.data() as { status?: string };
             if (lockData.status !== 'cancelled') {
-              throw new Error(`SEAT_CONFLICT:${lockRefs[i].slot.name}`);
+              throw new Error(`SEAT_CONFLICT:${persistentLockRefs[i].slot.name}`);
+            }
+          }
+        }
+
+        for (let i = 0; i < dateSnaps.length; i += 1) {
+          const snap = dateSnaps[i];
+          if (snap.exists()) {
+            const lockData = snap.data() as { status?: string };
+            if (lockData.status !== 'cancelled') {
+              throw new Error(`SEAT_CONFLICT:${dateLockRefs[i].slot.name}`);
             }
           }
         }
 
         const bookingRef = doc(db, 'bookings', bookingId);
-        const targetLockRef = doc(db, 'booking_locks', lockId);
+        const targetLockRef = doc(db, 'booking_locks', persistentLockId);
+        const targetLockIndex = persistentLockRefs.findIndex(
+          (entry) => entry.slot.id === selectedSlotId
+        );
+        const existingTargetLockSnap =
+          targetLockIndex >= 0 ? persistentSnaps[targetLockIndex] : null;
+
         tx.set(bookingRef, {
           id: bookingId,
           studentId: selectedStudent.id,
@@ -469,16 +510,24 @@ export default function BookSeatPage() {
           updatedAt: serverTimestamp(),
         });
 
-        tx.set(targetLockRef, {
-          id: lockId,
-          bookingId,
-          seatId: activeSelectedSeat.id,
-          floorId: selectedFloorId,
-          slotId: selectedSlotId,
-          bookingDate,
-          status: 'active',
-          updatedAt: serverTimestamp(),
-        });
+        if (existingTargetLockSnap?.exists()) {
+          tx.update(targetLockRef, {
+            bookingId,
+            status: 'active',
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(targetLockRef, {
+            id: persistentLockId,
+            bookingId,
+            seatId: activeSelectedSeat.id,
+            floorId: selectedFloorId,
+            slotId: selectedSlotId,
+            bookingDate,
+            status: 'active',
+            updatedAt: serverTimestamp(),
+          });
+        }
       });
 
       const slotLabel = `${selectedSlot.name} (${formatTime12h(selectedSlot.startTime)} – ${formatTime12h(selectedSlot.endTime)})`;
@@ -499,7 +548,7 @@ export default function BookSeatPage() {
         if (err.message.startsWith('SEAT_CONFLICT:')) {
           const conflictName = err.message.slice('SEAT_CONFLICT:'.length);
           toast.error(
-            `Seat ${activeSelectedSeat.seatCode} is already booked for ${conflictName} on ${bookingDate}.`
+            `Seat ${activeSelectedSeat.seatCode} is already occupied for ${conflictName}. Vacate it first to reassign.`
           );
           setSelectedSeat(null);
           return;
@@ -542,6 +591,66 @@ export default function BookSeatPage() {
       }
     } finally {
       setMarkingPaid(false);
+    }
+  };
+
+  const handleVacateSeat = async () => {
+    if (!vacateTarget) return;
+    const { booking, seatCode, studentName } = vacateTarget;
+    setVacating(true);
+    const bookingRef = doc(db, 'bookings', booking.id);
+    const persistentLockRef = doc(
+      db,
+      'booking_locks',
+      `${booking.seatId}_${booking.slotId}`
+    );
+    const dateLockRef = doc(
+      db,
+      'booking_locks',
+      `${booking.seatId}_${booking.slotId}_${booking.bookingDate}`
+    );
+
+    try {
+      await runTransaction(db, async (tx) => {
+        const [bkSnap, persistentSnap, dateSnap] = await Promise.all([
+          tx.get(bookingRef),
+          tx.get(persistentLockRef),
+          tx.get(dateLockRef),
+        ]);
+
+        if (!bkSnap.exists()) {
+          throw new Error('BOOKING_NOT_FOUND');
+        }
+
+        tx.update(bookingRef, {
+          status: 'cancelled',
+          updatedAt: serverTimestamp(),
+        });
+
+        if (persistentSnap.exists()) {
+          const lockData = persistentSnap.data() as { bookingId?: string };
+          if (lockData.bookingId === booking.id) {
+            tx.delete(persistentLockRef);
+          }
+        }
+        if (dateSnap.exists()) {
+          const lockData = dateSnap.data() as { bookingId?: string };
+          if (lockData.bookingId === booking.id) {
+            tx.delete(dateLockRef);
+          }
+        }
+      });
+
+      toast.success(`Vacated Seat ${seatCode} (${studentName}) — now available`);
+      setVacateTarget(null);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `bookings/${booking.id}`);
+      } catch {
+        toast.error('Could not vacate seat');
+      }
+    } finally {
+      setVacating(false);
     }
   };
 
@@ -879,15 +988,16 @@ export default function BookSeatPage() {
                   <Separator className="bg-[#E4DDD5]" />
                   <div className="space-y-2.5">
                     <p className="text-xs font-medium uppercase tracking-wide text-[#6E6762]">
-                      Occupied / Overlapping ({occupiedSeatRows.length})
+                      Occupied Seats ({occupiedSeatRows.length})
                     </p>
-                    <div className="max-h-64 overflow-y-auto divide-y divide-[#E4DDD5]/70 pr-1">
+                    <div className="max-h-72 overflow-y-auto divide-y divide-[#E4DDD5]/70 pr-1">
                       {occupiedSeatRows.map(({ seat, booking, student, shiftLabel }) => {
                         const dotColor = getBookedSeatColorByGender(student?.gender);
+                        const studentName = student?.name || 'Student';
                         return (
                           <div
                             key={booking.id}
-                            className="py-2 flex items-center justify-between gap-2 text-xs"
+                            className="py-2.5 flex items-center justify-between gap-2 text-xs"
                           >
                             <div className="min-w-0">
                               <p className="font-medium text-[#2C2A29] flex items-center gap-1.5 truncate">
@@ -895,12 +1005,13 @@ export default function BookSeatPage() {
                                   className="size-2.5 rounded-full shrink-0"
                                   style={{ backgroundColor: dotColor }}
                                 />
-                                <span>
-                                  {seat.seatCode} · {student?.name || 'Student'}
+                                <span className="truncate">
+                                  {seat.seatCode} · {studentName}
                                 </span>
                               </p>
                               <p className="text-[#6E6762] pl-4 tabular-nums">
-                                {shiftLabel} · {formatINR(booking.amount)} ·{' '}
+                                {shiftLabel} · Since {booking.bookingDate} ·{' '}
+                                {formatINR(booking.amount)} ·{' '}
                                 <span
                                   className={cn(
                                     'capitalize font-medium',
@@ -913,18 +1024,38 @@ export default function BookSeatPage() {
                                 </span>
                               </p>
                             </div>
-                            {booking.paymentStatus === 'pending' && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {booking.paymentStatus === 'pending' && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={markingPaid}
+                                  onClick={() => void handleMarkAsPaid(booking.id, false)}
+                                  className="h-7 px-2 text-[11px] border-[#DDD4CA] bg-[#FDFBF7] text-[#2C2A29] hover:bg-[#F4EFEA] cursor-pointer"
+                                >
+                                  Paid
+                                </Button>
+                              )}
                               <Button
                                 type="button"
-                                variant="outline"
+                                variant="ghost"
                                 size="sm"
-                                disabled={markingPaid}
-                                onClick={() => void handleMarkAsPaid(booking.id, false)}
-                                className="h-7 px-2 text-[11px] border-[#DDD4CA] bg-[#FDFBF7] text-[#2C2A29] hover:bg-[#F4EFEA] cursor-pointer shrink-0"
+                                onClick={() =>
+                                  setVacateTarget({
+                                    booking,
+                                    seatCode: seat.seatCode,
+                                    studentName,
+                                    shiftLabel,
+                                  })
+                                }
+                                className="h-7 px-2 text-[11px] text-[#C25E5E] hover:text-[#C25E5E] hover:bg-[#C25E5E]/10 cursor-pointer"
+                                title={`Vacate Seat ${seat.seatCode}`}
                               >
-                                Mark Paid
+                                <UserMinus className="size-3 mr-1" />
+                                Vacate
                               </Button>
-                            )}
+                            </div>
                           </div>
                         );
                       })}
@@ -1084,6 +1215,47 @@ export default function BookSeatPage() {
               {createdSummary?.paymentStatus === 'paid'
                 ? 'Done'
                 : 'Keep as Pending & Close'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Vacate Seat Confirmation Dialog */}
+      <Dialog
+        open={Boolean(vacateTarget)}
+        onOpenChange={(open) => {
+          if (!open) setVacateTarget(null);
+        }}
+      >
+        <DialogContent className="bg-[#FDFBF7] border-[#E4DDD5] text-[#2C2A29] sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle className="font-serif text-lg">
+              Vacate Seat {vacateTarget?.seatCode}
+            </DialogTitle>
+            <DialogDescription className="text-[#6E6762]">
+              Unseat{' '}
+              <span className="font-medium text-[#2C2A29]">
+                {vacateTarget?.studentName}
+              </span>{' '}
+              ({vacateTarget?.shiftLabel})? The seat will immediately become available for new assignments.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setVacateTarget(null)}
+              className="border-[#DDD4CA] bg-[#FDFBF7] text-[#2C2A29] cursor-pointer"
+            >
+              Keep Assigned
+            </Button>
+            <Button
+              type="button"
+              disabled={vacating}
+              onClick={() => void handleVacateSeat()}
+              className="bg-[#C25E5E] hover:bg-[#A94E4E] text-[#FDFBF7] cursor-pointer"
+            >
+              {vacating ? 'Vacating...' : 'Vacate Seat'}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -223,14 +223,23 @@ export default function LedgerPage() {
     if (!cancelTarget) return;
     setCancelling(true);
     const bookingRef = doc(db, 'bookings', cancelTarget.id);
-    const lockId = `${cancelTarget.seatId}_${cancelTarget.slotId}_${cancelTarget.bookingDate}`;
-    const lockRef = doc(db, 'booking_locks', lockId);
+    const persistentLockRef = doc(
+      db,
+      'booking_locks',
+      `${cancelTarget.seatId}_${cancelTarget.slotId}`
+    );
+    const dateLockRef = doc(
+      db,
+      'booking_locks',
+      `${cancelTarget.seatId}_${cancelTarget.slotId}_${cancelTarget.bookingDate}`
+    );
 
     try {
       await runTransaction(db, async (tx) => {
-        const [bkSnap, lockSnap] = await Promise.all([
+        const [bkSnap, persistentSnap, dateSnap] = await Promise.all([
           tx.get(bookingRef),
-          tx.get(lockRef),
+          tx.get(persistentLockRef),
+          tx.get(dateLockRef),
         ]);
 
         if (!bkSnap.exists()) {
@@ -242,20 +251,22 @@ export default function LedgerPage() {
           updatedAt: serverTimestamp(),
         });
 
-        if (lockSnap.exists()) {
-          const lockData = lockSnap.data() as { bookingId?: string };
+        if (persistentSnap.exists()) {
+          const lockData = persistentSnap.data() as { bookingId?: string };
           if (lockData.bookingId === cancelTarget.id) {
-            tx.update(lockRef, {
-              bookingId: cancelTarget.id,
-              status: 'cancelled',
-              updatedAt: serverTimestamp(),
-            });
+            tx.delete(persistentLockRef);
+          }
+        }
+        if (dateSnap.exists()) {
+          const lockData = dateSnap.data() as { bookingId?: string };
+          if (lockData.bookingId === cancelTarget.id) {
+            tx.delete(dateLockRef);
           }
         }
       });
 
       const seatCode = seatMap.get(cancelTarget.seatId)?.seatCode || 'Seat';
-      toast.success(`Cancelled booking and freed ${seatCode}`);
+      toast.success(`Vacated ${seatCode} and cancelled booking`);
       setCancelTarget(null);
     } catch (err) {
       try {

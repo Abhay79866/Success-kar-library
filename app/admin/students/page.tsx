@@ -6,6 +6,7 @@ import {
   deleteDoc,
   doc,
   onSnapshot,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -535,9 +536,55 @@ export default function StudentsPage() {
     if (!deleteTarget) return;
     setDeleting(true);
     const docPath = `students/${deleteTarget.id}`;
+    const activeStudentBookings = bookings.filter(
+      (b) => b.studentId === deleteTarget.id && b.status !== 'cancelled'
+    );
     try {
+      for (const bk of activeStudentBookings) {
+        const bookingRef = doc(db, 'bookings', bk.id);
+        const persistentLockRef = doc(
+          db,
+          'booking_locks',
+          `${bk.seatId}_${bk.slotId}`
+        );
+        const dateLockRef = doc(
+          db,
+          'booking_locks',
+          `${bk.seatId}_${bk.slotId}_${bk.bookingDate}`
+        );
+        await runTransaction(db, async (tx) => {
+          const [bkSnap, persistentSnap, dateSnap] = await Promise.all([
+            tx.get(bookingRef),
+            tx.get(persistentLockRef),
+            tx.get(dateLockRef),
+          ]);
+          if (bkSnap.exists()) {
+            tx.update(bookingRef, {
+              status: 'cancelled',
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (persistentSnap.exists()) {
+            const lockData = persistentSnap.data() as { bookingId?: string };
+            if (lockData.bookingId === bk.id) {
+              tx.delete(persistentLockRef);
+            }
+          }
+          if (dateSnap.exists()) {
+            const lockData = dateSnap.data() as { bookingId?: string };
+            if (lockData.bookingId === bk.id) {
+              tx.delete(dateLockRef);
+            }
+          }
+        });
+      }
+
       await deleteDoc(doc(db, 'students', deleteTarget.id));
-      toast.success(`Removed ${deleteTarget.name}`);
+      toast.success(
+        activeStudentBookings.length > 0
+          ? `Removed ${deleteTarget.name} and vacated their assigned seat`
+          : `Removed ${deleteTarget.name}`
+      );
       setDeleteTarget(null);
     } catch (err) {
       try {
